@@ -445,6 +445,11 @@ select[name=pool]{min-width:0;flex:1 1 auto;max-width:100%}
   .stats{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
 
+.carry-card{border-top:3px solid #c99443}
+.carry-note{font-size:.82rem;color:var(--muted);margin:10px 0 3px;line-height:1.5}
+.carry-card .eventTime b{font-size:.88rem}
+.carry-card .check[role="img"]{display:grid;place-items:center;cursor:default}
+.carry-card .eventTime small{font-size:.78rem}
 </style>
 </head><body>
 <div class="layout">
@@ -568,7 +573,7 @@ function validate(doc){
   const pr=r=>typeof r.title==='string'&&/^[0-3]$/.test(r.priority)&&(!r.tags||Array.isArray(r.tags)&&r.tags.every(t=>typeof t==='string'));
   return object(doc)&&sections.every(s=>ids(doc[s]))&&
     doc.events.every(e=>pr(e)&&dateOK(e.date)&&(!e.time||timeOK(e.time))&&(!e.repeat_end||dateOK(e.repeat_end))&&
-       ['none','daily','weekly','monthly'].includes(e.repeat)&&object(e.instances))&&
+       ['none','daily','weekly','monthly'].includes(e.repeat)&&object(e.instances)&&(!e.completedOn||object(e.completedOn)&&Object.entries(e.completedOn).every(([d,v])=>dateOK(d)&&dateOK(v))))&&
     doc.tasks.every(t=>pr(t)&&(!t.due||dateOK(t.due))&&ids(t.subtasks)&&t.subtasks.every(s=>typeof s.text==='string'))&&
     doc.habits.every(h=>typeof h.name==='string'&&object(h.logs)&&['daily','weekly','monthly'].includes(h.freq)&&Number.isInteger(+h.target)&&h.target>0&&!/[<>]/.test(h.emoji||''))&&
     Array.isArray(doc.focusLogs)&&doc.focusLogs.every(l=>object(l)&&dateOK(l.date)&&Number.isFinite(l.minutes));
@@ -840,7 +845,23 @@ const names={events:'日程',tasks:'任务',habits:'习惯'};
 let page='today',day=today(),pivot=day,calMode='month',filter='all',taskMode='list',taskFilter='open',expanded=new Set(),lastDay=today(),lastMin='',reviewDate=day;
 const get=(k,id,doc=state)=>doc[k].find(e=>e.id===id);
 const eventsOn=d=>state.events.filter(e=>applies(e,d)).sort((a,b)=>(a.time||'25').localeCompare(b.time||'25')||b.priority-a.priority);
-const countDay=d=>{const es=eventsOn(d);return [es.filter(e=>checked(e,d)).length,es.length]};
+// One source event/occurrence, many daily carry-over views. Never clone unchecked events.
+function carryOn(d,doc=state,asOf=today()){
+  if(d>asOf)return [];
+  const rows=[];
+  for(const e of doc.events){
+    if(e.date>=d)continue;
+    const last=e.repeat==='none'?e.date:e.repeat_end&&e.repeat_end<d?e.repeat_end:offset(d,-1);
+    for(let src=e.date;src<=last;src=offset(src,e.repeat==='weekly'?7:1)){
+      if(!applies(e,src))continue;
+      const actual=checked(e,src)?(e.completedOn?.[src]||src):null;
+      if(!actual||actual>=d)rows.push({e,src,actual,done:actual===d});
+    }
+  }
+  return rows.sort((a,b)=>(a.src+(a.e.time||'25')).localeCompare(b.src+(b.e.time||'25'))||b.e.priority-a.e.priority);
+}
+const nativeCountDay=d=>{const es=eventsOn(d);return [es.filter(e=>checked(e,d)).length,es.length]};
+const countDay=d=>{const [n,t]=nativeCountDay(d),carry=carryOn(d);return [n+carry.filter(r=>r.done).length,t+carry.length]};
 const percent=(a,b)=>b?Math.round(100*a/b):0;
 const focusSum=d=>state.focusLogs.filter(l=>l.date===d).reduce((s,l)=>s+l.minutes,0);
 const titleClean=e=>e.title.replace(/^[^·]{1,6}\s*·\s*/,'');
@@ -961,33 +982,51 @@ function eventRow(e,d,activeId){
       ${hot?'<span class="current"><i></i>进行中</span>':''}
       ${end?`<span>${icon('clock',14)}${esc(String(e.note||'').match(/·\s*(\d+)\s*分钟/)?.[1]||minOf(end)-minOf(e.time))} 分钟</span>`:''}
       ${e.repeat!=='none'?`<span>${icon('repeat',14)}${freqs[e.repeat]}</span>`:''}
+      ${done&&e.completedOn?.[d]>d?`<span class="label amber">${md(e.completedOn[d])} 补做完成</span>`:''}
       ${e.tags?.includes('考试')?'<span class="hot">考试</span>':''}</span></button>
     ${ib('editEvent','more','编辑 '+e.title,e.id,'event-more')}</article>`;
 }
-function timeline(list,current){
-  const n=list.filter(e=>checked(e,day)).length,total=list.length;
+function carryCard(rows,d){
+  if(!rows.length)return '';
+  const n=rows.filter(r=>r.done).length,canCheck=d===today();
+  const visible=rows.filter(r=>filter==='all'||!r.done);
+  return `<section class="card timeline carry-card"><div class="section-head"><h2>之前未完成的日程</h2><span class="label amber">${rows.length-n} 项待补做</span></div>
+    <div class="total"><span>补做完成 <b>${n}</b> / ${rows.length} 项</span>${progress(n,rows.length)}<b>${percent(n,rows.length)}%</b></div>
+    <p class="carry-note">来源日期保留；未完成的日程自动延续，补做一次即可同步原记录。</p>
+    <div class="eventList">${visible.map(({e,src,actual,done})=>{
+      const [tag,ico,col]=subject(e),end=until(e),dateAttr='data-date="'+src+'"';
+      return `<article class="event ${done?'completed':''}">
+        <div class="eventTime"><b>${md(src)}</b><small>${esc(e.time||'全天')}</small></div>
+        <span class="line">${canCheck?checkButton('toggle',done,e.id,e.title,dateAttr):`<span class="check ${done?'done':''}" role="img" aria-label="${done?'已补做':'当日未完成'}">${done?icon('check',16):''}</span>`}</span>
+        <button class="eventBody" ${attr('detail',e.id)} ${dateAttr}><strong>${esc(e.title)}</strong><span class="eventMeta"><span class="label ${col}">${esc(tag)}</span><span>${done?'当日补做完成':actual?md(actual)+'补做完成':'逾期 '+gap(d,src)+' 天'}</span>${end?`<span>${minOf(end)-minOf(e.time)} 分钟</span>`:''}</span></button>
+        ${ib('editEvent','more','编辑 '+e.title,e.id,'event-more')}</article>`;
+    }).join('')||empty('补做日程已全部完成')}</div></section>`;
+}
+function timeline(list,current,carry=carryOn(day)){
+  const n=list.filter(e=>checked(e,day)).length+carry.filter(r=>r.done).length,total=list.length+carry.length;
   const rows=list.filter(e=>filter==='all'||!checked(e,day)).map(e=>eventRow(e,day,current.active&&current.ev?.id)).join('');
   return `<section class="card timeline"><div class="section-head"><h2>${day===today()?'今日时间轴':md(day)+'的日程'}</h2>
     ${segment('filter',{all:'全部',pending:'待完成'},filter)}</div>
-    <div class="total"><span>已完成 <b>${n}</b> / ${total} 项</span>${progress(n,total)}<b>${percent(n,total)}%</b></div>
-    <div class="eventList">${rows||empty(total?'这一天的日程已全部完成':'这一天还没有安排','',btn('newEvent','添加日程','plus','soft'))}</div>
+    <div class="total"><span>当日合计 <b>${n}</b> / ${total} 项${carry.length?`（含 ${carry.length} 项补做）`:''}</span>${progress(n,total)}<b>${percent(n,total)}%</b></div>
+    <div class="eventList">${rows||empty(list.length?'这一天的日程已全部完成':'这一天还没有安排','',btn('newEvent','添加日程','plus','soft'))}</div>
     ${rows?btn('newEvent','添加日程','plus','bottom-add'):''}</section>`
 }
 function dashboard(){
-  const list=eventsOn(day),current=findNow(list,day,now().time);
+  const list=eventsOn(day),current=findNow(list,day,now().time),carry=carryOn(day);
   const due=state.tasks.filter(t=>!t.done&&t.due&&t.due<=day);
   return `<div class="dashboard"><div class="column maincol">
    <div class="week-strip">${Array.from({length:7},(_,i)=>offset(mon(day),i)).map(d=>btn('date',`<span>${week(d)}</span><b>${+d.slice(-2)}</b>`,'',d===day?'pick':'',d)).join('')}</div>
-   ${day===today()?hero(current,list):`<div class="row return">${btn('today','回到今天','calendarDay','soft')}${btn('newEvent','添加日程','plus','primary')}</div>`}
-   ${timeline(list,current)}
+   ${carryCard(carry,day)}
+   ${day===today()?(!current.ev&&carry.some(r=>!r.done)?'':hero(current,list)):`<div class="row return">${btn('today','回到今天','calendarDay','soft')}${btn('newEvent','添加日程','plus','primary')}</div>`}
+   ${timeline(list,current,carry)}
    ${due.length?`<section class="card block"><div class="section-head"><h2>到期任务</h2>${btn('go','全部任务','','link','tasks')}</div>${due.map(taskRow).join('')}</section>`:''}
    </div><div class="column sidecol">${calendar()}${examCard()}${state.habits.length?habitMini():''}</div></div>`
 }
 function calendarPage(){
-  const list=eventsOn(day);
+  const list=eventsOn(day),carry=carryOn(day);
   return `<div class="column"><div class="row between">${segment('calmode',{month:'月视图',week:'周视图',list:'全部日程'},calMode)}${btn('batch','批量添加','batch','soft')}</div>
    ${calMode==='list'?`<section class="card block"><div class="filters"><input type="search" id="listQuery" placeholder="搜索日程、日期、备注" aria-label="搜索日程"><select id="catFilter" aria-label="分类">${options({'':'全部分类',...fields})}</select><select id="prioFilter" aria-label="优先级">${options({'x':'全部优先级','3':'高','2':'中','1':'低','0':'无'},'x')}</select><label class="inline"><input type="checkbox" id="undone">未完成</label></div><div id="allResults">${showList()}</div></section>`:
-    calendar(true,calMode==='week')+timeline(list,findNow(list,day,now().time))}</div>`
+    calendar(true,calMode==='week')+carryCard(carry,day)+timeline(list,findNow(list,day,now().time),carry)}</div>`
 }
 function showList(query='',cat='',pri='x',pending=false){
   const rows=state.events.filter(e=>(!cat||cat===e.cat)&&(pri==='x'||+pri===+e.priority)&&(!pending||!checked(e,e.date))&&match(e,query)).sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
@@ -1034,7 +1073,7 @@ function habitsPage(){
 }
 function reviewPage(){
   const start=mon(reviewDate),days=Array.from({length:7},(_,i)=>offset(start,i));
-  const rows=days.map(d=>[d,...countDay(d),focusSum(d)]);
+  const rows=days.map(d=>[d,...nativeCountDay(d),focusSum(d)]);
   const sum=i=>rows.reduce((a,r)=>a+r[i],0),max=Math.max(1,...rows.map(x=>x[2]));
   let cats={},pending=[];
   for(const d of days)for(const e of eventsOn(d)){
@@ -1043,10 +1082,10 @@ function reviewPage(){
   }
   return `<div class="column"><div class="row between"><h2>${md(start)} – ${md(days[6])}</h2><div class="row">${btn('thisWeek','本周','','link')}${ib('reviewMove','prev','上一周','-1')}${ib('reviewMove','next','下一周','1')}</div></div>
    <div class="stats">${[['日程完成率',sum(2)?percent(sum(1),sum(2))+'%':'—'],['已完成',sum(1)+' / '+sum(2)],['专注时长',duration(sum(3))]].map(([a,b])=>`<div class="card"><small>${a}</small><strong>${b}</strong></div>`).join('')}</div>
-   <div class="quad"><section class="block card"><h2>一周安排</h2><div class="bars">${rows.map(([d,a,b])=>`<button ${attr('jumpDay',d)}><small>${a}/${b}</small><span style="height:${Math.max(3,b*146/max)}px"><i style="height:${percent(a,b)}%"></i></span>周${week(d)}</button>`).join('')}</div><small>深绿色为已完成，浅绿色为待完成。</small></section>
+   <div class="quad"><section class="block card"><h2>一周安排</h2><div class="bars">${rows.map(([d,a,b])=>`<button ${attr('jumpDay',d)}><small>${a}/${b}</small><span style="height:${Math.max(3,b*146/max)}px"><i style="height:${percent(a,b)}%"></i></span>周${week(d)}</button>`).join('')}</div><small>深绿色为已完成，浅绿色为待完成。复盘按原定日程计数一次，不重复累计补做记录。</small></section>
    <section class="block card"><h2>分类进度</h2>${Object.entries(cats).map(([k,[n,t]])=>`<div class="metric">${esc(k)}${progress(n,t)}<span>${n}/${t}</span></div>`).join('')||empty('本周暂无安排')}</section></div>
    <section class="block card"><h2>近 14 天完成率</h2><div class="fortnight">${Array.from({length:14},(_,i)=>{
-     const d=offset(today(),i-13),[n,t]=countDay(d);
+     const d=offset(today(),i-13),[n,t]=nativeCountDay(d);
      return btn('jumpDay',`<small>${d.slice(5).replace('-','/')}</small><b>${t?percent(n,t)+'%':'—'}</b>`,'',n===t&&t?'met':'',d)
    }).join('')}</div></section>
    <section class="block card"><h2>待回顾的日程 <small>${pending.length}</small></h2>${pending.map(([e,d])=>resultRow('events',e,d)).join('')||empty('这周暂无遗漏')}</section></div>`
@@ -1075,7 +1114,7 @@ function detail(id,d){
   const end=until(e),done=checked(e,d),[tag,ico,col]=subject(e);
   openDialog('日程详情',`<div class="detail"><span class="label ${col}">${esc(tag)}</span><h3>${esc(e.title)}</h3>
     <div class="row">${icon('cal',17)}${d} 周${week(d)}　${e.time||(/时段待定/.test(e.title)?'时间待定':'全天')}${end?' – '+end:''}</div>
-    <p>${esc(e.note)}</p><small>${esc([levels[e.priority],meta(e),e.repeat_end&&'重复至 '+e.repeat_end,e.remind_min&&'提前 '+e.remind_min+' 分钟'].filter(Boolean).join(' · '))}</small>
+    <p>${esc(e.note)}</p>${done&&e.completedOn?.[d]>d?`<p>实际补做日期：${e.completedOn[d]}</p>`:''}<small>${esc([levels[e.priority],meta(e),e.repeat_end&&'重复至 '+e.repeat_end,e.remind_min&&'提前 '+e.remind_min+' 分钟'].filter(Boolean).join(' · '))}</small>
     ${/马原|马克思/.test(e.title)?btn('practiceDay','进入马原自测','book','soft',d):''}
     </div><div class="actions">${btn('editEvent','编辑','edit','link',id)}${btn('toggle',done?'取消完成':'完成','check','soft',id,`data-date="${d}"`)}${btn('start',timer?'查看专注':'开始专注','play','primary',id)}</div>`);
 }
@@ -1116,7 +1155,8 @@ function saveForm(f){
     if((v.time!==(original.time||'')||v.end!==until(original))&&v.note===original.note&&until(original))e.note=cleanNote(original);
     Object.assign(e,{date:v.date,time:v.time,end:v.end,cat:v.cat,repeat:v.repeat,repeat_end:v.repeat==='none'?null:v.repeat_end||null,remind_min:+v.remind_min,instances:{...original.instances}});
     if(original.date&&original.repeat==='none'&&v.repeat==='none'&&original.date!==v.date){
-      const was=checked(original,original.date);delete e.instances[original.date];e.done=was;if(was)e.instances[v.date]=true
+      const was=checked(original,original.date);delete e.instances[original.date];e.done=was;if(was)e.instances[v.date]=true;
+      if(original.completedOn){e.completedOn={...original.completedOn};const actual=e.completedOn[original.date];delete e.completedOn[original.date];if(actual&&was)e.completedOn[v.date]=actual}
     }
     if(v.repeat!=='none')delete e.done;
   }else if(kind==='tasks'){
@@ -1306,12 +1346,18 @@ function sheet(){
 }
 
 
-function toggleEvent(id,d){
+function toggleEvent(id,d,restoreDate){
   const e=get('events',id);if(!e||!applies(e,d))return;
-  const yes=!checked(e,d);
+  const yes=!checked(e,d),previous=e.completedOn?.[d]||d,actual=restoreDate||today();
   closeDialog();
-  edit(doc=>{const row=get('events',id,doc);if(yes)row.instances[d]=true;else delete row.instances[d];if(row.repeat==='none')row.done=yes});
-  toast(yes?'日程已完成':'已取消完成',()=>{const x=get('events',id);if(x&&checked(x,d)===yes)toggleEvent(id,d)});
+  if(!edit(doc=>{
+    const row=get('events',id,doc);
+    row.completedOn??={};
+    if(yes){row.instances[d]=true;row.completedOn[d]=actual}
+    else {delete row.instances[d];delete row.completedOn[d]}
+    if(row.repeat==='none')row.done=yes;
+  }))return;
+  toast(yes?(d<actual?'补做已完成 · 原日程同步勾选':'日程已完成'):'已取消完成',()=>{const x=get('events',id);if(x&&checked(x,d)===yes)toggleEvent(id,d,previous)});
 }
 function createMenu(){
   openDialog('新建',`<div class="menu">${btn('newEvent','日程','cal')}${btn('newTask','任务','tasks')}${btn('newHabit','习惯','habits')}${btn('newExam','考试','cap')}${btn('batch','批量添加日程','batch')}</div>`);
